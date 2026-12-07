@@ -1,0 +1,821 @@
+# ===============================================================
+#  MDFSMVRP BENCHMARK:  Gurobi (exact MIP)  vs  Domino heuristic 
+# ===============================================================
+#  Both algorithms solve the SAME multi-depot fleet-size-and-mix VRP:
+#    * every customer is visited exactly once
+#    * each trip starts/ends at one depot and uses one vehicle type of that depot
+#    * trip load <= vehicle capacity
+#    * at most `max_vehicles` trips per (depot, type)   <- same cap for both solvers
+#    * objective = sum(fixed cost per trip) + sum(var cost per km * distance)
+#
+#  Pipeline per instance (seed):
+#    1. build ONE instance (nodes, vehicle table, distance matrix)
+#    2. run the Domino heuristic  -> upper bound H (fast)
+#    3. run Gurobi (optionally warm-started with H) -> incumbent G + lower bound LB
+#    4. compare:  gap_vs_gurobi = (H - G) / G     gap_vs_bound = (H - LB) / LB
+#       If Gurobi proves optimality (G == LB), both gaps are the heuristic's
+#       true optimality gap ("accuracy").
+#  Both solutions are re-costed by the SAME report function, so the numbers
+#  are directly comparable.
+# =============================================================================
+# !pip install gurobipy pandas numpy scipy matplotlib --quiet
+import time
+import itertools
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.optimize import linear_sum_assignment
+import gurobipy as gp
+from gurobipy import GRB
+
+# ============================ 1. CONFIGURATION ===============================
+# ---- benchmark ----
+SEEDS   = [13]        # one instance per seed; e.g. list(range(10)) for a 10-instance benchmark
+DATASET = "random"    # "random" = generator of the Gurobi script (NUM_DEPOTS, AREA_SIZE, triangular demand)
+                      # "sample" = generator of the heuristic script (2 fixed depots, area [-2,12]x[-3,6], demand 1-3)
+VERBOSE = True        # progress prints of the heuristic
+PLOT    = True        # side-by-side route maps per instance
+
+# ---- instance ("random" dataset) ----
+NUM_DEPOTS    = 2
+NUM_CUSTOMERS = 10
+AREA_SIZE     = 25.0                         # depots and customers uniform in [0, AREA_SIZE]^2
+DEMAND_A, DEMAND_B, DEMAND_C = 1.0, 2.0, 5.0  # triangular(a, mode b, c) demand, rounded up ...
+DEMAND_MIN, DEMAND_MAX = 1, 3                 # ... and clipped to [min, max] parcels
+
+# ---- fleet (1 Diesel + 1 EV type at every depot; shared by BOTH solvers) ----
+VEHICLE_CAPACITY    = 6
+FIXED_COST          = {"Diesel": 37.01, "EV": 46.12}  # £ per trip
+VAR_COST            = {"Diesel": 0.208,  "EV": 0.128}   # £ per km
+MAX_VEHICLES_BUFFER = 1   # cap per (depot,type) = ceil(total_demand / capacity) + buffer
+
+# ---- Gurobi ----
+GUROBI_TIME_LIMIT  = 180
+GUROBI_OUTPUT_FLAG = 1    # 1 = solver log, 0 = silent
+WARM_START         = True # give Gurobi the heuristic solution as MIP start (faster; the optimum is unchanged)
+
+# ---- heuristic: construction ----
+CONSTRUCTION = "domino_seq"  # "grasp" | "domino_seq" | "domino_split" (needs domino_tsp.py) | "hybrid"
+NUM_RESTARTS = 30            # multi-start constructions (seeds 0..NUM_RESTARTS-1)
+GRASP_K      = 3             # GRASP: pick randomly among the k cheapest insertions
+DS_PLAYERS   = 3             # Domino Sequence: number of hands
+DS_SELECT    = "cost"        # "dist" = nearest trip end | "cost" = cheapest cost increase
+DOMINO_TSP_ITERS = 100       # only for "domino_split"
+
+# ---- heuristic: improvement ----
+PERTURBATION       = "domino"  # "domino" (tile-based Domino Effect) | "ils" (ruin-and-recreate ILS)
+DOMINO_TILES       = 5         # parallel solutions
+DOMINO_CANDIDATES  = 5         # Domino moves per tile per iteration
+DOMINO_ITERS       = 10
+DOMINO_REMOVE_RATE = 0.2       # share of customers removed per move
+DOMINO_SEED        = 2000
+DOMINO_OPERATOR    = "de"      # "de" = D-E centroid operator | "rr" = greedy ruin-and-recreate
+DE_K, DE_W1, DE_MAX_SEG, DE_GAP = 7, 0.5, 7, 3
+DE_USE_MEMORY      = False
+NUM_PERTURBATIONS  = 50        # only for "ils"
+DESTROY_FRACTION   = 0.3
+PERTURBATION_SEED_BASE = 1000
+LOCAL_SEARCH_MAX_PASSES = 30
+NEIGHBOURS_K   = 15            # granular neighbourhood (>= n-1 means full neighbourhood)
+EXACT_TSP_MAX  = 8             # Held-Karp up to this many stops per trip, 2-opt above
+FLEET_PENALTY  = 10000         # safety net in the type assignment
+
+# ICCT-based cost splits (reporting only)
+FIXED_COST_SPLIT = {"Diesel": (0.560, 0.440), "EV": (0.705, 0.295)}          # depreciation / insurance&tax
+VAR_COST_SPLIT   = {"Diesel": (0.516, 0.380, 0.102), "EV": (0.418, 0.418, 0.163)}  # energy / maint / tyres
+GRB_STATUS = {2: "OPTIMAL", 3: "INFEASIBLE", 9: "TIME_LIMIT", 11: "INTERRUPTED"}
+
+# ============================ 2. INSTANCE ====================================
+def make_instance(seed):
+    """Return the node table (depots first, node_id = matrix row). The draw order
+    is identical to the original scripts, so the same seed gives the same data."""
+    rng = np.random.default_rng(seed)
+    if DATASET == "random":
+        dx, dy = rng.uniform(0, AREA_SIZE, NUM_DEPOTS), rng.uniform(0, AREA_SIZE, NUM_DEPOTS)
+        cx, cy = rng.uniform(0, AREA_SIZE, NUM_CUSTOMERS), rng.uniform(0, AREA_SIZE, NUM_CUSTOMERS)
+        u = rng.random(NUM_CUSTOMERS)                     # inverse-CDF of the triangular distribution
+        a, b, c = DEMAND_A, DEMAND_B, DEMAND_C
+        real = np.where(u < (b - a) / (c - a), a + np.sqrt(u * (b - a) * (c - a)),
+                        c - np.sqrt((1 - u) * (c - b) * (c - a)))
+        dem = np.clip(np.ceil(real), DEMAND_MIN, DEMAND_MAX).astype(int)
+    elif DATASET == "sample":
+        dx, dy = np.array([0.0, 10.0]), np.array([0.0, 2.0])
+        cx = rng.uniform(-2, 12, NUM_CUSTOMERS).round(2)
+        cy = rng.uniform(-3, 6, NUM_CUSTOMERS).round(2)
+        dem = rng.integers(1, 4, NUM_CUSTOMERS)
+    else:
+        raise ValueError(f"DATASET must be 'random' or 'sample', got {DATASET!r}")
+    nd, nc = len(dx), len(cx)
+    return pd.DataFrame({
+        "node_id": np.arange(nd + nc),
+        "name": [f"Depot_{chr(65 + i)}" for i in range(nd)] + [f"Cust_{i}" for i in range(nd, nd + nc)],
+        "x": np.r_[dx, cx], "y": np.r_[dy, cy], "demand": np.r_[np.zeros(nd, int), dem],
+    })
+
+
+def make_vehicle_types(nodes):
+    """One Diesel + one EV type per depot, same trip cap for both solvers."""
+    n_dep = int((nodes["demand"] == 0).sum())
+    cap = int(np.ceil(nodes["demand"].sum() / VEHICLE_CAPACITY)) + MAX_VEHICLES_BUFFER
+    rows = [dict(vtype_id=2 * d + k + 1, depot_index=d, type=t, capacity=VEHICLE_CAPACITY,
+                 fixed_cost=FIXED_COST[t], var_cost_per_km=VAR_COST[t], max_vehicles=cap)
+            for d in range(n_dep) for k, t in enumerate(("Diesel", "EV"))]
+    return pd.DataFrame(rows)
+
+
+def distance_matrix(nodes):
+    """Euclidean distances, vectorised (broadcasting), rounded to 2 dp as before."""
+    xy = nodes[["x", "y"]].to_numpy()
+    return np.sqrt(((xy[:, None, :] - xy[None, :, :]) ** 2).sum(-1)).round(2)
+
+# ============================ 3. SHARED PROBLEM OBJECT ========================
+class FSMVRP:
+    """Instance data + exact sub-solvers, used by the heuristic, by Gurobi (to
+    build the model) and by the common report. A heuristic solution is a list of
+    routes (depot, (c1, c2, ...)); the customer order is optimised by route_tsp."""
+
+    def __init__(self, nodes, vehicle_types, D):
+        assert nodes["node_id"].tolist() == list(range(len(nodes))), "node_id must be 0..n-1"
+        self.D = np.asarray(D, float)
+        self.D2 = self.D ** 2                                   # for the D-E centroid score
+        self.demand = dict(zip(nodes["node_id"], nodes["demand"].astype(float)))
+        self.customers = nodes.loc[nodes["demand"] > 0, "node_id"].tolist()
+        self.vtypes = [dict(vtype_id=int(r.vtype_id), depot=int(r.depot_index), vtype=r.type,
+                            capacity=float(r.capacity), fixed=float(r.fixed_cost),
+                            var=float(r.var_cost_per_km), max_trips=int(r.max_vehicles))
+                       for r in vehicle_types.itertuples()]
+        self.depots = sorted({t["depot"] for t in self.vtypes})
+        self.types_at = {d: [t for t in self.vtypes if t["depot"] == d] for d in self.depots}
+        self.max_cap = {d: max(t["capacity"] for t in self.types_at[d]) for d in self.depots}
+        self.min_trips = {d: min(t["max_trips"] for t in self.types_at[d]) for d in self.depots}
+        self.uncapped = all(t["max_trips"] >= len(self.customers) for t in self.vtypes)
+        self._check_feasible()
+        cust = np.array(self.customers)                          # granular neighbourhoods
+        k = min(NEIGHBOURS_K, len(cust) - 1)
+        self.neigh = {c: [int(x) for x in cust[np.argsort(self.D[c, cust])] if x != c][:k]
+                      for c in self.customers}
+        self.memory = {c: self.neigh[c][:DE_K] + list(self.depots) for c in self.customers}
+        self._tsp_cache, self._rc_cache = {}, {}                 # memoised route evaluations
+
+    def _check_feasible(self):
+        if any(self.demand[c] > max(self.max_cap.values()) + 1e-9 for c in self.customers):
+            raise ValueError("a customer's demand exceeds every vehicle capacity")
+        room = sum(t["max_trips"] * t["capacity"] for t in self.vtypes)
+        if room + 1e-9 < self.load(self.customers):
+            raise ValueError("Infeasible fleet cap: raise MAX_VEHICLES_BUFFER")
+
+    def load(self, custs):
+        return sum(self.demand[c] for c in custs)
+
+    def feasible_route(self, depot, custs):
+        return self.load(custs) <= self.max_cap[depot] + 1e-9
+
+    # ---- best stop order of one trip (Held-Karp exact / 2-opt), cached by customer set ----
+    def route_tsp(self, depot, custs):
+        key = (depot, frozenset(custs))
+        if key not in self._tsp_cache:
+            c, D = list(custs), self.D
+            if not c:
+                res = (0.0, ())
+            elif len(c) == 1:
+                res = (2 * D[depot, c[0]], tuple(c))
+            elif len(c) <= EXACT_TSP_MAX:
+                res = self._held_karp(depot, c)
+            else:
+                res = self._two_opt(depot, c)
+            self._tsp_cache[key] = res
+        return self._tsp_cache[key]
+
+    def _held_karp(self, depot, c):
+        D, m = self.D, len(c)
+        full = (1 << m) - 1
+        dp = {(1 << j, j): (D[depot, c[j]], None) for j in range(m)}
+        for size in range(2, m + 1):                  # subsets in increasing size
+            for idx in itertools.combinations(range(m), size):
+                mask = sum(1 << i for i in idx)
+                for j in idx:
+                    prev = mask ^ (1 << j)
+                    dp[(mask, j)] = min((dp[(prev, i)][0] + D[c[i], c[j]], i) for i in idx if i != j)
+        end, j = min((dp[(full, j)][0] + D[c[j], depot], j) for j in range(m))
+        order, mask = [], full
+        while j is not None:                          # backtrack the optimal order
+            order.append(c[j]); pj = dp[(mask, j)][1]; mask ^= (1 << j); j = pj
+        return end, tuple(reversed(order))
+
+    def _two_opt(self, depot, c):
+        D, tour, improved = self.D, [depot] + c, True
+        while improved:
+            improved, n = False, len(tour)
+            for i in range(n - 1):
+                for k in range(i + 2, n):
+                    a, b, cc, d = tour[i], tour[i + 1], tour[k], tour[(k + 1) % n]
+                    if D[a, cc] + D[b, d] + 1e-12 < D[a, b] + D[cc, d]:
+                        tour[i + 1:k + 1] = reversed(tour[i + 1:k + 1]); improved = True
+        dist = sum(D[tour[i], tour[(i + 1) % len(tour)]] for i in range(len(tour)))
+        return dist, tuple(tour[1:])
+
+    # ---- costs ----
+    def route_cost(self, depot, custs):
+        """Cheapest feasible vehicle type for one trip -> (cost, type dict). Cached."""
+        key = (depot, frozenset(custs))
+        if key not in self._rc_cache:
+            if not custs:
+                res = (0.0, None)
+            else:
+                dist, ld = self.route_tsp(depot, custs)[0], self.load(custs)
+                res = min(((t["fixed"] + t["var"] * dist, t) for t in self.types_at[depot]
+                           if ld <= t["capacity"] + 1e-9), key=lambda z: z[0], default=(float("inf"), None))
+            self._rc_cache[key] = res
+        return self._rc_cache[key]
+
+    def assign_depot(self, depot, routes):
+        """Exact type assignment of one depot's trips under the trip cap
+        (linear assignment over vehicle 'slots'). -> (cost, [type per route], violations)."""
+        routes = [cs for cs in routes if cs]
+        if not routes:
+            return 0.0, [], 0
+        if len(routes) <= self.min_trips[depot]:          # cap cannot bind -> independent choice
+            picks = [self.route_cost(depot, cs) for cs in routes]
+            return sum(p[0] for p in picks), [p[1] for p in picks], 0
+        slots = [t for t in self.types_at[depot] for _ in range(t["max_trips"])]
+        n_r, n_s = len(routes), len(slots)
+        C = np.full((n_r, max(n_s, n_r)), 1e9)
+        for r, cs in enumerate(routes):
+            dist, ld = self.route_tsp(depot, cs)[0], self.load(cs)
+            for s, t in enumerate(slots):
+                if ld <= t["capacity"] + 1e-9:
+                    C[r, s] = t["fixed"] + t["var"] * dist
+            C[r, n_s:] = self.route_cost(depot, cs)[0] + FLEET_PENALTY   # dummy slots = cap violation
+        rows, cols = linear_sum_assignment(C)
+        chosen, viol = [None] * n_r, 0
+        for r, s in zip(rows, cols):
+            if s < n_s:
+                chosen[r] = slots[s]
+            else:
+                viol += 1; chosen[r] = self.route_cost(depot, routes[r])[1]
+        return float(C[rows, cols].sum()), chosen, viol
+
+    def cost(self, sol):
+        if self.uncapped:
+            return sum(self.route_cost(d, cs)[0] for d, cs in sol)
+        return sum(self.assign_depot(d, [cs for dep, cs in sol if dep == d])[0] for d in self.depots)
+
+    def trial_cost(self, sol, cur, edits, adds=()):
+        """Cost after replacing sol[i] by edits[i] and appending `adds`
+        (delta evaluation when uncapped, depot-wise re-assignment when capped)."""
+        if self.uncapped:
+            return cur + sum(self.route_cost(*new)[0] - self.route_cost(*sol[i])[0] for i, new in edits.items()) \
+                       + sum(self.route_cost(*r)[0] for r in adds)
+        trial = list(sol)
+        for i, new in edits.items():
+            trial[i] = new
+        return self.cost(trial + list(adds))
+
+    def typed_plan(self, sol):
+        """Heuristic solution -> plan [(depot, ordered stops, type dict)] with exact types."""
+        plan = []
+        for d in self.depots:
+            routes = [cs for dep, cs in sol if dep == d and cs]
+            for cs, t in zip(routes, self.assign_depot(d, routes)[1]):
+                plan.append((d, self.route_tsp(d, cs)[1], t))
+        return plan
+
+# ============================ 4. HEURISTIC: CONSTRUCTION ======================
+def direct_insertion_construct(P, seed=0, grasp_k=GRASP_K):
+    """GRASP direct insertion: score every (customer, nearby route) and
+    (customer, new route) option by true cost increase (+ penalty for opening a
+    route) and pick randomly among the grasp_k cheapest."""
+    rng = np.random.default_rng(seed)
+    lam = max(t["fixed"] for t in P.vtypes)
+    remaining = list(P.customers); rng.shuffle(remaining)
+    sol, where, cur = [], {}, 0.0
+    while remaining:
+        cands = []
+        for c in remaining:
+            for i in {where[n] for n in P.neigh[c] if n in where}:
+                new = (sol[i][0], sol[i][1] + (c,))
+                if P.feasible_route(*new):
+                    cands.append((P.trial_cost(sol, cur, {i: new}) - cur, c, i, new[0]))
+            for d in P.depots:
+                cands.append((P.trial_cost(sol, cur, {}, [(d, (c,))]) - cur + lam, c, None, d))
+        cands.sort(key=lambda t: t[0])
+        delta, c, i, d = cands[int(rng.integers(min(grasp_k, len(cands))))]
+        if i is None:
+            sol.append((d, (c,))); where[c] = len(sol) - 1; cur += delta - lam
+        else:
+            sol[i] = (d, sol[i][1] + (c,)); where[c] = i; cur += delta
+        remaining.remove(c)
+    return sol
+
+
+def optimal_split(P, tour):
+    """Prins split of a giant tour into consecutive trips (any depot, cheapest type)."""
+    n, cap = len(tour), max(P.max_cap.values())
+    V, pred = [0.0] + [float("inf")] * n, [None] * (n + 1)
+    for j in range(n):
+        load = 0.0
+        for i in range(j + 1, n + 1):
+            load += P.demand[tour[i - 1]]
+            if load > cap + 1e-9:
+                break
+            seg = tuple(tour[j:i])
+            for d in P.depots:
+                if P.feasible_route(d, seg) and V[j] + P.route_cost(d, seg)[0] < V[i] - 1e-12:
+                    V[i], pred[i] = V[j] + P.route_cost(d, seg)[0], (j, d)
+    sol, i = [], n
+    while i > 0:
+        j, d = pred[i]; sol.append((d, tuple(tour[j:i]))); i = j
+    return sol[::-1]
+
+
+def domino_split_construct(P, seed=0):
+    """Domino TSP giant tour (external domino_tsp.py) + optimal split."""
+    import domino_tsp as DT
+    rng = np.random.default_rng(seed)
+    cust = np.array(P.customers)
+    order = DT.solve(P.D[np.ix_(cust, cust)], DT.Config(max_it=DOMINO_TSP_ITERS), seed=seed + 1)["tour"]
+    tour = [int(cust[i]) for i in order]
+    k = int(rng.integers(len(tour))); tour = tour[k:] + tour[:k]
+    return optimal_split(P, tour[::-1] if rng.random() < 0.5 else tour)
+
+
+def domino_seq_construct(P, seed=0, players=DS_PLAYERS, select=DS_SELECT):
+    """Domino Sequence for VRP: customers are dealt into `players` hands; players
+    take turns placing one customer either at a trip end ("dist") or where the
+    trip cost increases least ("cost"), or opening a new trip."""
+    rng = np.random.default_rng(seed)
+    deck = list(P.customers); rng.shuffle(deck)
+    hands = [deck[i::players] for i in range(players)]
+    trips, loads, D = [], [], P.D                      # trips: [depot, [stops]]
+    while any(hands):
+        for h in hands:
+            if not h:
+                continue
+            best = None                                # (score, customer, trip index, end/depot)
+            if select == "dist":
+                new_best = None
+                for c in h:
+                    dd = min(P.depots, key=lambda d: D[d, c])
+                    if new_best is None or D[dd, c] < new_best[0]:
+                        new_best = (D[dd, c], c, dd)
+                    for ti, (d, st) in enumerate(trips):
+                        if loads[ti] + P.demand[c] <= P.max_cap[d] + 1e-9:
+                            for end, node in ((0, st[0]), (1, st[-1])):
+                                if best is None or D[c, node] < best[0]:
+                                    best = (D[c, node], c, ti, end)
+                if best is None or new_best[0] < best[0]:
+                    _, c, d = new_best; trips.append([d, [c]]); loads.append(P.demand[c])
+                else:
+                    _, c, ti, end = best
+                    trips[ti][1].insert(0, c) if end == 0 else trips[ti][1].append(c)
+                    loads[ti] += P.demand[c]
+            else:
+                for c in h:
+                    for ti, (d, st) in enumerate(trips):
+                        if loads[ti] + P.demand[c] <= P.max_cap[d] + 1e-9:
+                            sc = P.route_cost(d, tuple(st) + (c,))[0] - P.route_cost(d, tuple(st))[0]
+                            if best is None or sc < best[0]:
+                                best = (sc, c, ti, None)
+                    for d in P.depots:
+                        sc = P.route_cost(d, (c,))[0]
+                        if best is None or sc < best[0]:
+                            best = (sc, c, None, d)
+                _, c, ti, x = best
+                if ti is None:
+                    trips.append([x, [c]]); loads.append(P.demand[c])
+                else:
+                    trips[ti][1].append(c); loads[ti] += P.demand[c]
+            h.remove(c)
+    return [(d, tuple(st)) for d, st in trips]
+
+
+def construct(P, seed):
+    if CONSTRUCTION == "domino_seq":
+        return domino_seq_construct(P, seed)
+    if CONSTRUCTION == "domino_split":
+        return domino_split_construct(P, seed)
+    if CONSTRUCTION == "hybrid":
+        return domino_split_construct(P, seed) if seed % 2 == 0 else direct_insertion_construct(P, seed)
+    return direct_insertion_construct(P, seed)
+
+# ============================ 5. HEURISTIC: LOCAL SEARCH ======================
+def local_search(P, sol, max_passes=LOCAL_SEARCH_MAX_PASSES):
+    """First-improvement sweeps over RELOCATE (to a nearby / new route), SWAP,
+    2-for-1 EXCHANGE and REDEPOT, restricted to granular neighbours."""
+    sol = [r for r in sol if r[1]]
+    cur = P.cost(sol)
+    for _ in range(max_passes):
+        improved = False
+        where = {c: i for i, (_, cs) in enumerate(sol) for c in cs}
+
+        def apply(edits, adds, newcost):
+            nonlocal cur, improved
+            for i, r in edits.items():
+                sol[i] = r
+                for c in r[1]:
+                    where[c] = i
+            for r in adds:
+                sol.append(r)
+                for c in r[1]:
+                    where[c] = len(sol) - 1
+            cur, improved = newcost, True
+
+        for c in P.customers:                                    # RELOCATE
+            a = where[c]; da, ca = sol[a]
+            newA, best = (da, tuple(x for x in ca if x != c)), None
+            for b in {where[n] for n in P.neigh[c]} - {a}:
+                nb = (sol[b][0], sol[b][1] + (c,))
+                if P.feasible_route(*nb):
+                    tc = P.trial_cost(sol, cur, {a: newA, b: nb})
+                    if tc < cur - 1e-6 and (best is None or tc < best[0]):
+                        best = (tc, {a: newA, b: nb}, ())
+            for d in P.depots:
+                if d == da and len(ca) == 1:
+                    continue
+                tc = P.trial_cost(sol, cur, {a: newA}, [(d, (c,))])
+                if tc < cur - 1e-6 and (best is None or tc < best[0]):
+                    best = (tc, {a: newA}, ((d, (c,)),))
+            if best:
+                apply(best[1], best[2], best[0])
+
+        for c1 in P.customers:                                   # SWAP
+            a, best = where[c1], None
+            da, ca = sol[a]
+            for c2 in P.neigh[c1]:
+                b = where[c2]
+                if b == a:
+                    continue
+                db, cb = sol[b]
+                newA = (da, tuple(c2 if x == c1 else x for x in ca))
+                newB = (db, tuple(c1 if x == c2 else x for x in cb))
+                if P.feasible_route(*newA) and P.feasible_route(*newB):
+                    tc = P.trial_cost(sol, cur, {a: newA, b: newB})
+                    if tc < cur - 1e-6 and (best is None or tc < best[0]):
+                        best = (tc, {a: newA, b: newB})
+            if best:
+                apply(best[1], (), best[0])
+
+        for c1 in P.customers:                                   # EXCHANGE 2-for-1
+            a, best = where[c1], None
+            da, ca = sol[a]
+            for b in {where[n] for n in P.neigh[c1]} - {a}:
+                db, cb = sol[b]
+                for c2, c3 in itertools.combinations(cb, 2):
+                    newA = (da, tuple(x for x in ca if x != c1) + (c2, c3))
+                    newB = (db, tuple(x for x in cb if x not in (c2, c3)) + (c1,))
+                    if P.feasible_route(*newA) and P.feasible_route(*newB):
+                        tc = P.trial_cost(sol, cur, {a: newA, b: newB})
+                        if tc < cur - 1e-6 and (best is None or tc < best[0]):
+                            best = (tc, {a: newA, b: newB})
+            if best:
+                apply(best[1], (), best[0])
+
+        for i in range(len(sol)):                                # REDEPOT
+            d, cs = sol[i]
+            for d2 in P.depots:
+                if cs and d2 != d and P.feasible_route(d2, cs):
+                    tc = P.trial_cost(sol, cur, {i: (d2, cs)})
+                    if tc < cur - 1e-6:
+                        apply({i: (d2, cs)}, (), tc); break
+
+        sol = [r for r in sol if r[1]]
+        if not improved:
+            break
+    return sol, P.cost(sol)
+
+
+def validate(P, sol):
+    seen = [c for _, cs in sol for c in cs]
+    assert len(seen) == len(set(seen)) and set(seen) == set(P.customers), "customers missing/duplicated"
+    assert all(P.feasible_route(d, cs) for d, cs in sol), "capacity violated"
+
+# ============================ 6. HEURISTIC: IMPROVEMENT =======================
+def ruin_and_recreate(P, sol, rng, destroy_fraction=DESTROY_FRACTION):
+    """Random removal + greedy cheapest reinsertion."""
+    all_c = [c for _, cs in sol for c in cs]
+    k = min(len(all_c), max(1, round(len(all_c) * destroy_fraction)))
+    removed = [int(c) for c in rng.choice(all_c, size=k, replace=False)]
+    rs = set(removed)
+    sol = [r for r in ((d, tuple(c for c in cs if c not in rs)) for d, cs in sol) if r[1]]
+    cur = P.cost(sol)
+    rng.shuffle(removed)
+    for c in removed:
+        opts = [(P.trial_cost(sol, cur, {i: (d, cs + (c,))}), i, (d, cs + (c,)))
+                for i, (d, cs) in enumerate(sol) if P.feasible_route(d, cs + (c,))]
+        opts += [(P.trial_cost(sol, cur, {}, [(d, (c,))]), None, (d, (c,))) for d in P.depots]
+        cur, i, new = min(opts, key=lambda z: z[0])
+        sol.append(new) if i is None else sol.__setitem__(i, new)
+    return sol
+
+
+def iterated_local_search(P, sol):
+    rng = np.random.default_rng(PERTURBATION_SEED_BASE)
+    best, best_cost = sol, P.cost(sol)
+    for _ in range(NUM_PERTURBATIONS):
+        cand, cc = local_search(P, ruin_and_recreate(P, best, rng))
+        if cc < best_cost - 1e-6:
+            validate(P, cand); best, best_cost = cand, cc
+    return best, best_cost
+
+
+def de_destroy(P, sol, rng, remove_rate):
+    """D-E destroy: remove spaced segments of consecutive stops (never through a depot)."""
+    seq = [(d, list(P.route_tsp(d, cs)[1])) for d, cs in sol]
+    n = sum(len(cs) for _, cs in seq)
+    k_seg = max(1, round(remove_rate * n / ((DE_MAX_SEG + 1) / 2)))
+    removed, blocked = [set() for _ in seq], [set() for _ in seq]
+    segs = tries = 0
+    while segs < k_seg and tries < 10 * n:
+        tries += 1
+        ri = int(rng.integers(len(seq))); m = len(seq[ri][1])
+        length = int(rng.integers(1, min(DE_MAX_SEG, m) + 1))
+        start = int(rng.integers(0, m - length + 1))
+        idx = set(range(start, start + length))
+        if idx & (removed[ri] | blocked[ri]):
+            continue
+        removed[ri] |= idx; blocked[ri] |= set(range(start - DE_GAP, start + length + DE_GAP)); segs += 1
+    out = [c for ri, (_, cs) in enumerate(seq) for j, c in enumerate(cs) if j in removed[ri]]
+    if not out:                                           # fallback: scattered customers
+        all_c = [c for _, cs in seq for c in cs]
+        out = [int(c) for c in rng.choice(all_c, size=min(len(all_c), max(1, round(remove_rate * n))), replace=False)]
+    gone = set(out)
+    return [(d, [c for c in cs if c not in gone]) for d, cs in seq if any(c not in gone for c in cs)], out
+
+
+def de_repair(P, partial, removed, remove_rate, w1=DE_W1, k=DE_K):
+    """D-E repair: reinsert hardest-first; shortlist edges by squared distance to
+    the edge's weighted centroid  w*D2(r,a) + u*D2(r,b) - w*u*D2(a,b), then insert
+    on the shortlisted edge with the smallest detour."""
+    D, D2, u, re = P.D, P.D2, 1.0 - w1, k - 1
+    sol = [(d, list(cs)) for d, cs in partial]
+    loads = [P.load(cs) for _, cs in sol]
+    top_n = min(re, 10**9) if remove_rate > 0.2 else (2 if remove_rate > 0.1 else 1)
+
+    def edges():
+        A, B, R, J = [], [], [], []
+        for ri, (d, cs) in enumerate(sol):
+            path = [d] + cs + [d]
+            A += path[:-1]; B += path[1:]; R += [ri] * (len(path) - 1); J += range(len(path) - 1)
+        return np.array(A, int), np.array(B, int), np.array(R, int), np.array(J, int)
+
+    def best_edge(r, A, B, R, ktop):
+        ok = np.array([loads[ri] + P.demand[r] <= P.max_cap[sol[ri][0]] + 1e-9 for ri in R], bool)
+        if DE_USE_MEMORY:
+            mem = np.array(P.memory[r]); in_mem = ok & np.isin(A, mem) & np.isin(B, mem)
+            ok = in_mem if in_mem.any() else ok
+        idx = np.flatnonzero(ok)
+        if idx.size == 0:
+            return None
+        s2 = w1 * D2[r, A[idx]] + u * D2[r, B[idx]] - w1 * u * D2[A[idx], B[idx]]
+        top = idx[np.argsort(s2, kind="stable")[:ktop]]
+        delta = D[r, A[top]] + D[r, B[top]] - D[A[top], B[top]]
+        return int(top[np.argmin(delta)]), float(delta.min())
+
+    A, B, R, J = edges()
+    H = [np.inf if (res := best_edge(r, A, B, R, max(2, re))) is None else res[1] for r in removed]
+    for r in [removed[i] for i in np.argsort(-np.array(H), kind="stable")]:   # hardest first
+        A, B, R, J = edges()
+        res = best_edge(r, A, B, R, top_n) if len(A) else None
+        if res is None:                                   # no room -> new trip at nearest depot
+            sol.append((min(P.depots, key=lambda d: D[d, r]), [r])); loads.append(P.demand[r])
+        else:
+            ri, j = R[res[0]], J[res[0]]
+            sol[ri][1].insert(j, r); loads[ri] += P.demand[r]
+    return [(d, tuple(cs)) for d, cs in sol]
+
+
+def domino_vrp_op(P, sol, rng):
+    """One Domino move (destroy + repair) followed by local search."""
+    if DOMINO_OPERATOR == "de":
+        partial, removed = de_destroy(P, sol, rng, DOMINO_REMOVE_RATE)
+        return local_search(P, de_repair(P, partial, removed, DOMINO_REMOVE_RATE))
+    return local_search(P, ruin_and_recreate(P, sol, rng, DOMINO_REMOVE_RATE))
+
+
+def domino_vrp_improve(P, starts, verbose=VERBOSE):
+    """Domino Effect scheme: the DOMINO_TILES best distinct starts evolve in
+    parallel; each tile keeps its best of DOMINO_CANDIDATES moves if it improves."""
+    rng = np.random.default_rng(DOMINO_SEED)
+    seen, pool = set(), []
+    for sol, c in sorted(starts, key=lambda z: z[1]):
+        key = frozenset((d, frozenset(cs)) for d, cs in sol)
+        if key not in seen:
+            seen.add(key); pool.append({"sol": sol, "cost": c})
+        if len(pool) == DOMINO_TILES:
+            break
+    for it in range(1, DOMINO_ITERS + 1):
+        for t in pool:
+            cand, cc = min((domino_vrp_op(P, t["sol"], rng) for _ in range(DOMINO_CANDIDATES)),
+                           key=lambda z: z[1])
+            if cc < t["cost"] - 1e-6:
+                validate(P, cand); t.update(sol=cand, cost=cc)
+        pool.sort(key=lambda z: z["cost"])
+        if verbose:
+            print(f"  [Domino] iter {it}/{DOMINO_ITERS} | best £{pool[0]['cost']:.2f}", flush=True)
+    return pool[0]["sol"], pool[0]["cost"]
+
+
+def heuristic_solve(P):
+    """Multi-start construction + local search, then Domino (or ILS) improvement.
+    Returns the typed plan and run info."""
+    t0 = time.perf_counter()
+    starts = []
+    for s in range(NUM_RESTARTS):
+        sol, c = local_search(P, construct(P, s))
+        validate(P, sol); starts.append((sol, c))
+    if VERBOSE:
+        cs = [c for _, c in starts]
+        print(f"  Multi-start ({NUM_RESTARTS}): best £{min(cs):.2f}, worst £{max(cs):.2f}")
+    if PERTURBATION == "domino":
+        best, cost = domino_vrp_improve(P, starts)
+    else:
+        best, cost = iterated_local_search(P, min(starts, key=lambda z: z[1])[0])
+    return P.typed_plan(best), dict(cost=cost, runtime=time.perf_counter() - t0)
+
+# ============================ 7. GUROBI EXACT MIP =============================
+def gurobi_solve(P, start_plan=None):
+    """Vehicle-indexed MIP (one binary copy per allowed trip of each (depot,type)).
+    x[i,j,v] = vehicle v drives i->j, y[v] = vehicle v is used. Subtours are cut
+    lazily. Model built with tupledict.sum / prod (fast) instead of nested loops."""
+    t0 = time.perf_counter()
+    cust, dem, D = P.customers, P.demand, P.D
+    veh = [t for t in P.vtypes for _ in range(t["max_trips"])]     # one entry per trip copy
+    V = range(len(veh))
+    arcs = [(i, j, v) for v in V for i in [veh[v]["depot"]] + cust
+            for j in [veh[v]["depot"]] + cust if i != j]
+
+    m = gp.Model("MDFSMVRP")
+    m.Params.OutputFlag, m.Params.TimeLimit, m.Params.LazyConstraints = GUROBI_OUTPUT_FLAG, GUROBI_TIME_LIMIT, 1
+    x = m.addVars(arcs, vtype=GRB.BINARY, name="x")
+    y = m.addVars(len(veh), vtype=GRB.BINARY, name="y")
+    m.setObjective(y.prod({v: veh[v]["fixed"] for v in V}) +
+                   x.prod({(i, j, v): veh[v]["var"] * D[i, j] for i, j, v in arcs}), GRB.MINIMIZE)
+
+    m.addConstrs((x.sum("*", j, "*") == 1 for j in cust), "visit")               # each customer once
+    m.addConstrs((x.sum(h, "*", v) == x.sum("*", h, v)                             # flow conservation
+                  for v in V for h in [veh[v]["depot"]] + cust), "flow")
+    m.addConstrs((x.sum(veh[v]["depot"], "*", v) == y[v] for v in V), "leave")    # used => leaves depot once
+    m.addConstrs((gp.quicksum(dem[j] * x.sum("*", j, v) for j in cust)            # capacity
+                  <= veh[v]["capacity"] * y[v] for v in V), "cap")
+    m.addConstrs((x.sum("*", j, v) <= y[v] for v in V for j in cust), "link")     # tighter LP bound
+    m.addConstrs((y[v] >= y[v + 1] for v in V[:-1] if veh[v] is veh[v + 1]), "sym")  # symmetry breaking
+
+    # ---- optional MIP start from the heuristic plan ----
+    if start_plan:
+        m.setAttr("Start", list(x.values()), [0.0] * len(x)); m.setAttr("Start", list(y.values()), [0.0] * len(y))
+        used = set()
+        for d, seq, t in start_plan:
+            v = next((v for v in V if veh[v]["vtype_id"] == t["vtype_id"] and v not in used), None)
+            if v is None:
+                continue                                   # cannot happen when the plan respects the cap
+            used.add(v); y[v].Start = 1
+            path = [d, *seq, d]
+            for i, j in zip(path[:-1], path[1:]):
+                x[i, j, v].Start = 1
+
+    # ---- lazy subtour elimination: one solution read per callback, aggregated cut ----
+    xkeys, xvars = list(x.keys()), list(x.values())
+
+    def subtour_cb(model, where):
+        if where != GRB.Callback.MIPSOL:
+            return
+        succ = {}
+        for (i, j, v), val in zip(xkeys, model.cbGetSolution(xvars)):
+            if val > 0.5:
+                succ.setdefault(v, {})[i] = j
+        for v, s in succ.items():
+            dep = veh[v]["depot"]
+            seen, cur = {dep}, s.get(dep)
+            while cur is not None and cur != dep:          # the depot-connected trip
+                seen.add(cur); cur = s.get(cur)
+            for start in s:                                # every other cycle is a subtour
+                if start in seen:
+                    continue
+                cyc, cur = [], start
+                while cur is not None and cur not in seen:
+                    seen.add(cur); cyc.append(cur); cur = s.get(cur)
+                # valid for ALL vehicles: arcs inside S can only form paths -> <= |S|-1
+                model.cbLazy(gp.quicksum(x.sum(i, j, "*") for i in cyc for j in cyc if i != j) <= len(cyc) - 1)
+
+    m.optimize(subtour_cb)
+    res = dict(status=GRB_STATUS.get(m.Status, str(m.Status)), runtime=time.perf_counter() - t0,
+               solver_time=m.Runtime, plan=None, cost=np.nan, bound=np.nan, mip_gap=np.nan)
+    if m.SolCount == 0:
+        return res
+
+    # ---- extract trips by following successors from the depot ----
+    xv = m.getAttr("X", x)
+    plan = []
+    for v in V:
+        if y[v].X > 0.5:
+            s = {i: j for (i, j, w), val in xv.items() if w == v and val > 0.5}
+            dep, seq, cur = veh[v]["depot"], [], s[veh[v]["depot"]]
+            while cur != dep:
+                seq.append(cur); cur = s[cur]
+            plan.append((dep, tuple(seq), veh[v]))
+    res.update(plan=plan, cost=m.ObjVal, bound=m.ObjBound, mip_gap=m.MIPGap)
+    return res
+
+# ============================ 8. COMMON REPORT & PLOTS ========================
+def build_report(P, plan):
+    """Re-cost any plan [(depot, ordered stops, type)] the same way for both solvers."""
+    rows, counter = [], {}
+    for d, seq, t in plan:
+        path = [d, *seq, d]
+        dist = float(P.D[path[:-1], path[1:]].sum())
+        counter[t["vtype_id"]] = counter.get(t["vtype_id"], 0) + 1
+        fixed, var, load = t["fixed"], t["var"] * dist, P.load(seq)
+        (dep_r, ins_r), (en_r, ma_r, ty_r) = FIXED_COST_SPLIT[t["vtype"]], VAR_COST_SPLIT[t["vtype"]]
+        rows.append(dict(
+            vehicle_id=f"{t['vtype'][0]}{t['vtype_id']}_{counter[t['vtype_id']]}", depot_index=d,
+            vehicle_type=t["vtype"], customers=" ".join(map(str, seq)), route=path,
+            distance_km=dist, total_demand=load, capacity=t["capacity"],
+            capacity_utilization=f"{100 * load / t['capacity']:.1f}%",
+            fixed_cost=fixed, var_cost=var, ops_cost=fixed + var,
+            depreciation_cost=fixed * dep_r, insurance_tax_cost=fixed * ins_r,
+            energy_cost=var * en_r, maintenance_cost=var * ma_r, tyre_cost=var * ty_r))
+    return pd.DataFrame(rows)
+
+
+def draw_routes(ax, nodes, seg_df, title):
+    colors = {"Diesel": "tab:red", "EV": "tab:green"}
+    dep, cus = nodes[nodes["demand"] == 0], nodes[nodes["demand"] > 0]
+    ax.scatter(cus["x"], cus["y"], marker="o", s=60, c="lightgray", zorder=4)
+    ax.scatter(dep["x"], dep["y"], marker="s", s=120, c="black", zorder=5)
+    for r in dep.itertuples():
+        ax.annotate(r.name, (r.x, r.y), textcoords="offset points", xytext=(6, 6))
+    for r in cus.itertuples():
+        ax.annotate(str(r.node_id), (r.x, r.y), textcoords="offset points", xytext=(4, 4), fontsize=8)
+    xy = nodes[["x", "y"]].to_numpy()
+    for r in seg_df.itertuples():
+        ax.plot(xy[r.route, 0], xy[r.route, 1], c=colors[r.vehicle_type], lw=2, alpha=0.8,
+                label=f"{r.vehicle_id} ({r.vehicle_type})")
+    ax.set_title(title, fontsize=10); ax.set_xlabel("x"); ax.set_ylabel("y")
+    if 0 < len(seg_df) <= 15:
+        ax.legend(loc="best", fontsize=7)
+
+
+def summarise(df):
+    if df.empty:
+        return dict(total_cost=np.nan, fixed_cost=np.nan, var_cost=np.nan, distance_km=np.nan, trips=0, trips_by_type={})
+    return dict(total_cost=df["ops_cost"].sum(), fixed_cost=df["fixed_cost"].sum(), var_cost=df["var_cost"].sum(),
+                distance_km=df["distance_km"].sum(), trips=len(df),
+                trips_by_type=df["vehicle_type"].value_counts().to_dict())
+
+# ============================ 9. PIPELINE =====================================
+COLS = ["vehicle_id", "depot_index", "vehicle_type", "customers", "distance_km",
+        "total_demand", "capacity", "fixed_cost", "var_cost", "ops_cost"]
+
+
+def run_instance(seed):
+    """Build one instance, solve it with both algorithms and compare."""
+    nodes = make_instance(seed)
+    P = FSMVRP(nodes, make_vehicle_types(nodes), distance_matrix(nodes))
+    cap = P.vtypes[0]["max_trips"]
+    print(f"\n{'=' * 78}\nSEED {seed} | {DATASET} | {len(P.depots)} depots, {len(P.customers)} customers, "
+          f"{int(P.load(P.customers))} parcels | cap {cap} trips per (depot,type)\n{'=' * 78}")
+
+    print("\n--- Domino heuristic ---")
+    h_plan, h = heuristic_solve(P)
+    h_df = build_report(P, h_plan)
+
+    print("\n--- Gurobi MIP ---")
+    g = gurobi_solve(P, h_plan if WARM_START else None)
+    g_df = build_report(P, g["plan"]) if g["plan"] else pd.DataFrame(columns=COLS)
+
+    hs, gs = summarise(h_df), summarise(g_df)
+    H, G, LB = hs["total_cost"], gs["total_cost"], g["bound"]
+    same = g["plan"] is not None and \
+        {(d, frozenset(s), t["vtype"]) for d, s, t in h_plan} == {(d, frozenset(s), t["vtype"]) for d, s, t in g["plan"]}
+
+    print("\n=== ROUTES: Domino heuristic ===\n" + h_df[COLS].round(2).to_string(index=False))
+    print("\n=== ROUTES: Gurobi ===\n" + (g_df[COLS].round(2).to_string(index=False) if len(g_df) else "no solution"))
+    comp = pd.DataFrame({"Domino heuristic": {**hs, "runtime_s": h["runtime"]},
+                         "Gurobi": {**gs, "runtime_s": g["runtime"]}})
+    print("\n=== COMPARISON ===\n" + comp.to_string())
+    print(f"\nGurobi status {g['status']} | lower bound £{LB:.2f} | MIP gap {100 * g['mip_gap']:.4f}%")
+    print(f"Heuristic gap vs Gurobi solution: {100 * (H - G) / G:+.4f}%   |   vs lower bound: {100 * (H - LB) / LB:+.4f}%"
+          f"   |   identical solution: {same}")
+
+    if PLOT:
+        fig, axes = plt.subplots(1, 2, figsize=(13, 5.5), sharex=True, sharey=True)
+        draw_routes(axes[0], nodes, h_df, f"Domino heuristic — £{H:.2f} ({h['runtime']:.1f}s)")
+        draw_routes(axes[1], nodes, g_df, f"Gurobi ({g['status']}) — £{G:.2f} ({g['runtime']:.1f}s)")
+        fig.suptitle(f"Seed {seed}: heuristic gap {100 * (H - G) / G:+.2f}%"); plt.tight_layout(); plt.show()
+
+    return dict(seed=seed, n_customers=len(P.customers), heur_cost=H, gurobi_cost=G, gurobi_bound=LB,
+                gurobi_status=g["status"], gap_vs_gurobi_pct=100 * (H - G) / G, gap_vs_bound_pct=100 * (H - LB) / LB,
+                heur_time_s=h["runtime"], gurobi_time_s=g["runtime"], same_solution=same,
+                heur_trips=hs["trips_by_type"], gurobi_trips=gs["trips_by_type"])
+
+
+if __name__ == "__main__":
+    t0 = time.perf_counter()
+    results = pd.DataFrame([run_instance(s) for s in SEEDS])
+    print(f"\n{'#' * 78}\nBENCHMARK SUMMARY ({len(results)} instance(s), {time.perf_counter() - t0:.1f}s total)\n{'#' * 78}")
+    print(results.drop(columns=["heur_trips", "gurobi_trips"]).round(4).to_string(index=False))
+    opt = results["gurobi_status"] == "OPTIMAL"
+    print(f"\nMean gap vs Gurobi: {results['gap_vs_gurobi_pct'].mean():.4f}%  | max {results['gap_vs_gurobi_pct'].max():.4f}%"
+          f"\nOptimal solution found by heuristic: {int(results['same_solution'].sum())}/{len(results)} "
+          f"(Gurobi proved optimality on {int(opt.sum())}/{len(results)})"
+          f"\nMean runtime: heuristic {results['heur_time_s'].mean():.2f}s | Gurobi {results['gurobi_time_s'].mean():.2f}s")
